@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 import requests
 from fpdf import FPDF
+from fpdf.errors import FPDFException
 from google import genai
 from google.genai import types
 
@@ -23,7 +24,6 @@ PRODUCTS_DIR = Path("products")
 COVERS_DIR.mkdir(exist_ok=True)
 PRODUCTS_DIR.mkdir(exist_ok=True)
 
-# High-converting B2B / creator / freelancer micro-niches (buyers actually pay for these)
 NICHES = [
     "Solo Real Estate Agent AI Lead Follow-Up & Listing Toolkit",
     "Shopify Store Owner Abandoned Cart & Product Copy Playbook",
@@ -57,8 +57,13 @@ def save_catalog(data: dict) -> None:
 
 
 def clean_for_gumroad(text: str) -> str:
-    # Gumroad's automated review flags em-dashes in descriptions/titles
     return text.replace("\u2014", "-").replace("\u2013", "-").strip()
+
+
+def check_response(resp: requests.Response, label: str) -> None:
+    if not resp.ok:
+        print(f"[error] {label} ({resp.status_code}): {resp.text}")
+        resp.raise_for_status()
 
 
 def gemini_json(prompt: str) -> dict:
@@ -90,7 +95,6 @@ def pick_next_niche(catalog: dict) -> str:
     for niche in NICHES:
         if niche not in used:
             return niche
-    # Once seeded niches finish, Gemini invents fresh adjacent B2B niches
     idea = gemini_json(
         f"Invent 1 specific, high-demand B2B/freelancer digital toolkit niche NOT in this list: {list(used)}. "
         'Return JSON: {"niche": "..."}'
@@ -149,7 +153,7 @@ def generate_cover_image(prompt: str, out_path: Path) -> Path:
         json={"prompt": prompt, "steps": 4},
         timeout=90,
     )
-    resp.raise_for_status()
+    check_response(resp, "Cloudflare FLUX")
     img_bytes = base64.b64decode(resp.json()["result"]["image"])
     out_path.write_bytes(img_bytes)
     return out_path
@@ -157,14 +161,23 @@ def generate_cover_image(prompt: str, out_path: Path) -> Path:
 
 def build_pdf(blueprint: dict, chapters: list[dict], cover_path: Path, pdf_path: Path) -> Path:
     pdf = FPDF()
+    pdf.set_margins(15, 15, 15)
     pdf.set_auto_page_break(auto=True, margin=18)
 
-    font_regular = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-    font_bold = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-    font_mono = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
-    pdf.add_font("Body", "", font_regular)
-    pdf.add_font("Body", "B", font_bold)
-    pdf.add_font("Mono", "", font_mono)
+    pdf.add_font("Body", "", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+    pdf.add_font("Body", "B", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
+    pdf.add_font("Mono", "", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf")
+
+    def safe_multi(h: float, text: str, **kwargs) -> None:
+        txt = str(text or "").strip() or " "
+        pdf.set_x(pdf.l_margin)
+        try:
+            pdf.multi_cell(pdf.epw, h, txt, new_x="LMARGIN", new_y="NEXT", **kwargs)
+        except FPDFException:
+            pdf.set_x(pdf.l_margin)
+            pdf.multi_cell(
+                pdf.epw, h, txt, new_x="LMARGIN", new_y="NEXT", wrapmode="CHAR", **kwargs
+            )
 
     # --- Cover Page ---
     pdf.add_page()
@@ -173,46 +186,48 @@ def build_pdf(blueprint: dict, chapters: list[dict], cover_path: Path, pdf_path:
     pdf.image(str(cover_path), x=35, y=28, w=140)
     pdf.set_y(182)
     pdf.set_text_color(255, 255, 255)
-    pdf.set_font("Body", "B", 22)
-    pdf.multi_cell(0, 11, blueprint["title"], align="C")
+    pdf.set_font("Body", "B", 20)
+    safe_multi(10, blueprint["title"], align="C")
     pdf.ln(4)
     pdf.set_text_color(203, 213, 225)
-    pdf.set_font("Body", "", 12)
-    pdf.multi_cell(0, 7, blueprint["subtitle"], align="C")
+    pdf.set_font("Body", "", 11.5)
+    safe_multi(7, blueprint["subtitle"], align="C")
 
     # --- Chapters ---
     for idx, (mod, content) in enumerate(zip(blueprint["modules"], chapters), start=1):
         pdf.add_page()
         pdf.set_fill_color(15, 23, 42)
         pdf.rect(0, 0, 210, 24, "F")
-        pdf.set_xy(14, 7)
+        pdf.set_xy(15, 7)
         pdf.set_text_color(255, 255, 255)
-        pdf.set_font("Body", "B", 13)
-        pdf.cell(0, 10, f"MODULE {idx}: {mod['title']}")
+        pdf.set_font("Body", "B", 12)
+        pdf.cell(pdf.epw, 10, f"MODULE {idx}: {mod['title']}", new_x="LMARGIN", new_y="NEXT")
 
         pdf.set_y(32)
         pdf.set_text_color(30, 41, 59)
         pdf.set_font("Body", "", 10.5)
-        pdf.multi_cell(0, 6.2, content["overview"])
+        safe_multi(6.2, content["overview"])
         pdf.ln(4)
 
         pdf.set_font("Body", "B", 11.5)
-        pdf.cell(0, 8, "Execution Checklist", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_x(pdf.l_margin)
+        pdf.cell(pdf.epw, 8, "Execution Checklist", new_x="LMARGIN", new_y="NEXT")
         pdf.set_font("Body", "", 10)
         for step in content["action_checklist"]:
-            pdf.multi_cell(0, 6, f"[ ] {step}")
+            safe_multi(6, f"[ ] {step}")
         pdf.ln(4)
 
         pdf.set_font("Body", "B", 11.5)
-        pdf.cell(0, 8, "Copy-Paste Template / Prompt", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_x(pdf.l_margin)
+        pdf.cell(pdf.epw, 8, "Copy-Paste Template / Prompt", new_x="LMARGIN", new_y="NEXT")
         pdf.set_fill_color(241, 245, 249)
-        pdf.set_font("Mono", "", 9)
-        pdf.multi_cell(0, 5.2, content["copy_paste_template"], fill=True, border=1)
+        pdf.set_font("Mono", "", 8.5)
+        safe_multi(5.2, content["copy_paste_template"], fill=True, border=1)
         pdf.ln(5)
 
         pdf.set_fill_color(254, 249, 195)
         pdf.set_font("Body", "B", 10)
-        pdf.multi_cell(0, 6, f"PRO TIP: {content['pro_tip']}", fill=True)
+        safe_multi(6, f"PRO TIP: {content['pro_tip']}", fill=True)
 
     pdf.output(str(pdf_path))
     return pdf_path
@@ -224,7 +239,7 @@ def push_cover_for_public_url(cover_path: Path) -> str:
     subprocess.run(["git", "add", str(cover_path)], check=True)
     subprocess.run(["git", "commit", "-m", f"Add cover {cover_path.name}"], check=False)
     subprocess.run(["git", "push"], check=True)
-    time.sleep(5)  # allow GitHub raw CDN propagation
+    time.sleep(5)
     return f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/{cover_path.as_posix()}"
 
 
@@ -236,12 +251,12 @@ def upload_file_to_gumroad(file_path: Path) -> str:
         data={"filename": file_path.name, "file_size": len(file_bytes)},
         timeout=30,
     )
-    presign.raise_for_status()
+    check_response(presign, "Gumroad presign")
     pdata = presign.json()
     part = pdata["parts"][0]
 
     s3_put = requests.put(part["presigned_url"], data=file_bytes, timeout=120)
-    s3_put.raise_for_status()
+    check_response(s3_put, "Gumroad S3 PUT")
     etag = s3_put.headers["ETag"]
 
     complete = requests.post(
@@ -255,11 +270,11 @@ def upload_file_to_gumroad(file_path: Path) -> str:
         },
         timeout=30,
     )
-    complete.raise_for_status()
+    check_response(complete, "Gumroad complete")
     return complete.json()["file_url"]
 
 
-def publish_to_gumroad(blueprint: dict, file_url: str, cover_url: str) -> dict:
+def publish_to_gumroad(blueprint: dict, file_url: str, filename: str, cover_url: str) -> dict:
     title = clean_for_gumroad(blueprint["title"])
     desc = clean_for_gumroad(blueprint["gumroad_html_description"])
     tags = [re.sub(r"[^a-z0-9\- ]", "", t.lower()).strip()[:20] for t in blueprint["tags"][:5]]
@@ -272,7 +287,6 @@ def publish_to_gumroad(blueprint: dict, file_url: str, cover_url: str) -> dict:
         ("customizable_price", "true"),
         ("suggested_price_cents", str(blueprint["suggested_price_cents"])),
         ("description", desc),
-        ("files[][url]", file_url),
     ] + [("tags[]", t) for t in tags if t]
 
     create = requests.post(
@@ -281,11 +295,17 @@ def publish_to_gumroad(blueprint: dict, file_url: str, cover_url: str) -> dict:
         data=payload,
         timeout=30,
     )
-    create.raise_for_status()
-    product = create.json()["product"]
-    pid = product["id"]
+    check_response(create, "Gumroad create product")
+    pid = create.json()["product"]["id"]
 
-    # Attach public cover & thumbnail
+    attach = requests.put(
+        f"https://api.gumroad.com/v2/products/{pid}",
+        params={"access_token": GUMROAD_TOKEN},
+        data=[("files[][url]", file_url), ("files[][name]", filename)],
+        timeout=30,
+    )
+    check_response(attach, "Gumroad attach file")
+
     for endpoint in ("covers", "thumbnail"):
         r = requests.post(
             f"https://api.gumroad.com/v2/products/{pid}/{endpoint}",
@@ -296,13 +316,12 @@ def publish_to_gumroad(blueprint: dict, file_url: str, cover_url: str) -> dict:
         if not r.ok:
             print(f"[warn] {endpoint} attach returned {r.status_code}: {r.text}")
 
-    # Enable live on Gumroad Discover
     enable = requests.put(
         f"https://api.gumroad.com/v2/products/{pid}/enable",
         params={"access_token": GUMROAD_TOKEN},
         timeout=30,
     )
-    enable.raise_for_status()
+    check_response(enable, "Gumroad enable")
     return enable.json()["product"]
 
 
@@ -318,7 +337,7 @@ def main():
     chapters = []
     for mod in blueprint["modules"]:
         chapters.append(generate_module_content(blueprint["title"], mod))
-        time.sleep(2)  # gentle pacing for Gemini free tier
+        time.sleep(2)
 
     print("[3/6] Generating FLUX.1 cover...")
     cover_path = generate_cover_image(blueprint["cover_prompt"], COVERS_DIR / f"{slug}.jpg")
@@ -329,10 +348,11 @@ def main():
 
     print("[5/6] Uploading PDF to Gumroad S3...")
     file_url = upload_file_to_gumroad(pdf_path)
-    pdf_path.unlink(missing_ok=True)  # never keep paid PDF on runner/repo
+    pdf_name = pdf_path.name
+    pdf_path.unlink(missing_ok=True)
 
     print("[6/6] Publishing product live...")
-    product = publish_to_gumroad(blueprint, file_url, cover_url)
+    product = publish_to_gumroad(blueprint, file_url, pdf_name, cover_url)
 
     catalog["published_niches"].append(niche)
     catalog["products"].append({"id": product["id"], "name": product["name"], "url": product.get("short_url")})
