@@ -6,7 +6,7 @@ import subprocess
 import time
 from pathlib import Path
 import requests
-from fpdf2 import FPDF
+from fpdf import FPDF
 from google import genai
 from google.genai import types
 
