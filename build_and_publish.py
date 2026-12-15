@@ -10,6 +10,7 @@ from fpdf import FPDF
 from fpdf.errors import FPDFException
 from google import genai
 from google.genai import types
+from PIL import Image, ImageDraw, ImageFont
 
 # --- Config from GitHub Secrets ---
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
@@ -21,8 +22,10 @@ GITHUB_REPO = os.environ.get("GITHUB_REPOSITORY", "")
 CATALOG_FILE = Path("catalog.json")
 COVERS_DIR = Path("covers")
 PRODUCTS_DIR = Path("products")
+PROMOS_DIR = Path("promos")
 COVERS_DIR.mkdir(exist_ok=True)
 PRODUCTS_DIR.mkdir(exist_ok=True)
+PROMOS_DIR.mkdir(exist_ok=True)
 
 NICHES = [
     "Solo Real Estate Agent AI Lead Follow-Up & Listing Toolkit",
@@ -111,13 +114,13 @@ def generate_product_blueprint(niche: str) -> dict:
 Create a commercial digital toolkit for the niche: "{niche}".
 Return strict JSON with these exact keys:
 {{
-  "title": "Punchy product title under 65 chars (no em-dashes)",
-  "subtitle": "Clear 1-sentence outcome promise",
+  "title": "Punchy product title under 60 chars (no em-dashes)",
+  "subtitle": "Clear 1-sentence outcome promise under 95 chars",
   "slug": "lowercase-hyphenated-slug",
   "price_cents": 700,
   "suggested_price_cents": 1200,
   "tags": ["tag1", "tag2", "tag3", "tag4", "tag5"],
-  "cover_prompt": "Minimalist modern 3D editorial book cover illustration for {niche}, clean dark navy and gold palette, studio lighting, no text",
+  "cover_prompt": "Abstract dark navy and gold 3D geometric waves and glass architecture representing {niche}, luxury minimalist studio lighting, blank center space, strictly no books, no text, no letters, no words, no numbers",
   "gumroad_html_description": "<p>Hook paragraph</p><h2>What Is Inside</h2><ul><li>Benefit 1</li><li>Benefit 2</li><li>Benefit 3</li><li>Benefit 4</li></ul><h2>Who This Is For</h2><p>Target buyer paragraph</p>",
   "modules": [
     {{"title": "Module 1 Title", "goal": "What this solves"}},
@@ -149,7 +152,24 @@ Return strict JSON:
     return gemini_json(prompt)
 
 
-def generate_cover_image(prompt: str, out_path: Path) -> Path:
+def wrap_text_lines(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, max_width: int) -> list[str]:
+    words = text.split()
+    lines, current = [], ""
+    for word in words:
+        test = f"{current} {word}".strip()
+        bbox = draw.textbbox((0, 0), test, font=font)
+        if (bbox[2] - bbox[0]) <= max_width:
+            current = test
+        else:
+            if current:
+                lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    return lines
+
+
+def generate_cover_image(prompt: str, title: str, subtitle: str, out_path: Path) -> Path:
     url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/@cf/black-forest-labs/flux-1-schnell"
     resp = requests.post(
         url,
@@ -158,8 +178,44 @@ def generate_cover_image(prompt: str, out_path: Path) -> Path:
         timeout=90,
     )
     data = check_response(resp, "Cloudflare FLUX")
-    img_bytes = base64.b64decode(data["result"]["image"])
-    out_path.write_bytes(img_bytes)
+    out_path.write_bytes(base64.b64decode(data["result"]["image"]))
+
+    # Stamp clean, typo-free typography with Pillow
+    img = Image.open(out_path).convert("RGBA")
+    w, h = img.size
+    overlay = Image.new("RGBA", (w, h), (10, 18, 36, 175))
+    img = Image.alpha_composite(img, overlay)
+    draw = ImageDraw.Draw(img)
+
+    draw.rectangle([42, 42, w - 42, h - 42], outline=(234, 179, 8, 230), width=5)
+
+    font_badge = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 26)
+    font_title = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 58)
+    font_sub = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 30)
+
+    # Top badge
+    badge_text = "PRO AI TOOLKIT & SOP VAULT"
+    bb = draw.textbbox((0, 0), badge_text, font=font_badge)
+    bw = bb[2] - bb[0]
+    draw.rounded_rectangle([(w - bw) // 2 - 28, 120, (w + bw) // 2 + 28, 178], radius=24, fill=(234, 179, 8, 255))
+    draw.text(((w - bw) // 2, 134), badge_text, font=font_badge, fill=(15, 23, 42, 255))
+
+    # Centered Title
+    title_lines = wrap_text_lines(draw, title, font_title, w - 160)
+    y = 290
+    for line in title_lines:
+        tb = draw.textbbox((0, 0), line, font=font_title)
+        draw.text(((w - (tb[2] - tb[0])) // 2, y), line, font=font_title, fill=(255, 255, 255, 255))
+        y += 76
+
+    # Subtitle
+    y += 28
+    for line in wrap_text_lines(draw, subtitle, font_sub, w - 180):
+        sb = draw.textbbox((0, 0), line, font=font_sub)
+        draw.text(((w - (sb[2] - sb[0])) // 2, y), line, font=font_sub, fill=(203, 213, 225, 255))
+        y += 42
+
+    img.convert("RGB").save(out_path, "JPEG", quality=92)
     return out_path
 
 
@@ -233,6 +289,32 @@ def build_pdf(blueprint: dict, chapters: list[dict], cover_path: Path, pdf_path:
 
     pdf.output(str(pdf_path))
     return pdf_path
+
+
+def generate_video_promo_file(blueprint: dict, live_url: str, slug: str) -> None:
+    prompt = f"""
+Create a 25-second TikTok/Reels/Shorts promo kit for "{blueprint['title']}" ({blueprint['subtitle']}).
+Live URL: {live_url}
+Return strict JSON:
+{{
+  "voiceover_script": "Punchy 25-second spoken script with strong hook and CTA to link in bio/comments.",
+  "scene_prompts": [
+    "9:16 vertical cinematic AI video prompt for Scene 1 (pain point), no text",
+    "9:16 vertical cinematic AI video prompt for Scene 2 (digital solution), no text",
+    "9:16 vertical cinematic AI video prompt for Scene 3 (happy outcome), no text"
+  ],
+  "social_caption": "Short post caption including {live_url} and 4 hashtags."
+}}
+"""
+    promo = gemini_json(prompt)
+    text = (
+        f"PRODUCT: {blueprint['title']}\nURL: {live_url}\n\n"
+        f"=== VOICEOVER SCRIPT ===\n{promo['voiceover_script']}\n\n"
+        f"=== AI VIDEO PROMPTS (9:16) ===\n"
+        + "\n".join(f"{i}. {p}" for i, p in enumerate(promo["scene_prompts"], 1))
+        + f"\n\n=== CAPTION ===\n{promo['social_caption']}\n"
+    )
+    (PROMOS_DIR / f"{slug}.txt").write_text(text, encoding="utf-8")
 
 
 def push_cover_for_public_url(cover_path: Path) -> str:
@@ -340,8 +422,10 @@ def main():
         chapters.append(generate_module_content(blueprint["title"], mod))
         time.sleep(2)
 
-    print("[3/6] Generating FLUX.1 cover...")
-    cover_path = generate_cover_image(blueprint["cover_prompt"], COVERS_DIR / f"{slug}.jpg")
+    print("[3/6] Generating clean cover...")
+    cover_path = generate_cover_image(
+        blueprint["cover_prompt"], blueprint["title"], blueprint["subtitle"], COVERS_DIR / f"{slug}.jpg"
+    )
     cover_url = push_cover_for_public_url(cover_path) if GITHUB_REPO else ""
 
     print("[4/6] Rendering PDF...")
@@ -352,13 +436,19 @@ def main():
     pdf_name = pdf_path.name
     pdf_path.unlink(missing_ok=True)
 
-    print("[6/6] Publishing product live...")
+    print("[6/6] Publishing product & saving video prompts...")
     product = publish_to_gumroad(blueprint, file_url, pdf_name, cover_url)
+    live_url = product.get("short_url") or ""
+    generate_video_promo_file(blueprint, live_url, slug)
 
     catalog["published_niches"].append(niche)
-    catalog["products"].append({"id": product["id"], "name": product["name"], "url": product.get("short_url")})
+    catalog["products"].append({"id": product["id"], "name": product["name"], "url": live_url})
     save_catalog(catalog)
-    print(f"DONE! Live URL: {product.get('short_url')}")
+
+    subprocess.run(["git", "add", "catalog.json", "promos"], check=False)
+    subprocess.run(["git", "commit", "-m", f"Save catalog and promo for {slug}"], check=False)
+    subprocess.run(["git", "push"], check=False)
+    print(f"DONE! Live URL: {live_url}")
 
 
 if __name__ == "__main__":
