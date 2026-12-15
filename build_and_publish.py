@@ -40,9 +40,9 @@ NICHES = [
 ]
 
 FREE_GEMINI_MODELS = [
-    os.environ.get("GEMINI_MODEL", "gemini-3.7-flash"),
+    os.environ.get("GEMINI_MODEL", "gemini-3.8-flash"),
     "gemini-3.5-flash-lite",
-    "gemini-2.5-flash",
+    "gemini-4-hydrogen",
 ]
 
 
@@ -60,10 +60,14 @@ def clean_for_gumroad(text: str) -> str:
     return text.replace("\u2014", "-").replace("\u2013", "-").strip()
 
 
-def check_response(resp: requests.Response, label: str) -> None:
+def check_response(resp: requests.Response, label: str) -> dict:
     if not resp.ok:
         print(f"[error] {label} ({resp.status_code}): {resp.text}")
         resp.raise_for_status()
+    data = resp.json()
+    if isinstance(data, dict) and data.get("success") is False:
+        raise RuntimeError(f"{label} rejected by Gumroad: {data}")
+    return data
 
 
 def gemini_json(prompt: str) -> dict:
@@ -86,7 +90,7 @@ def gemini_json(prompt: str) -> dict:
         except Exception as e:
             print(f"[warn] Model {model} failed: {e}")
             last_err = e
-            time.sleep(2)
+            time.sleep(1)
     raise RuntimeError(f"All Gemini models failed: {last_err}")
 
 
@@ -153,8 +157,8 @@ def generate_cover_image(prompt: str, out_path: Path) -> Path:
         json={"prompt": prompt, "steps": 4},
         timeout=90,
     )
-    check_response(resp, "Cloudflare FLUX")
-    img_bytes = base64.b64decode(resp.json()["result"]["image"])
+    data = check_response(resp, "Cloudflare FLUX")
+    img_bytes = base64.b64decode(data["result"]["image"])
     out_path.write_bytes(img_bytes)
     return out_path
 
@@ -179,7 +183,6 @@ def build_pdf(blueprint: dict, chapters: list[dict], cover_path: Path, pdf_path:
                 pdf.epw, h, txt, new_x="LMARGIN", new_y="NEXT", wrapmode="CHAR", **kwargs
             )
 
-    # --- Cover Page ---
     pdf.add_page()
     pdf.set_fill_color(15, 23, 42)
     pdf.rect(0, 0, 210, 297, "F")
@@ -193,7 +196,6 @@ def build_pdf(blueprint: dict, chapters: list[dict], cover_path: Path, pdf_path:
     pdf.set_font("Body", "", 11.5)
     safe_multi(7, blueprint["subtitle"], align="C")
 
-    # --- Chapters ---
     for idx, (mod, content) in enumerate(zip(blueprint["modules"], chapters), start=1):
         pdf.add_page()
         pdf.set_fill_color(15, 23, 42)
@@ -251,12 +253,11 @@ def upload_file_to_gumroad(file_path: Path) -> str:
         data={"filename": file_path.name, "file_size": len(file_bytes)},
         timeout=30,
     )
-    check_response(presign, "Gumroad presign")
-    pdata = presign.json()
+    pdata = check_response(presign, "Gumroad presign")
     part = pdata["parts"][0]
 
     s3_put = requests.put(part["presigned_url"], data=file_bytes, timeout=120)
-    check_response(s3_put, "Gumroad S3 PUT")
+    s3_put.raise_for_status()
     etag = s3_put.headers["ETag"]
 
     complete = requests.post(
@@ -270,8 +271,8 @@ def upload_file_to_gumroad(file_path: Path) -> str:
         },
         timeout=30,
     )
-    check_response(complete, "Gumroad complete")
-    return complete.json()["file_url"]
+    cdata = check_response(complete, "Gumroad complete")
+    return cdata["file_url"]
 
 
 def publish_to_gumroad(blueprint: dict, file_url: str, filename: str, cover_url: str) -> dict:
@@ -295,8 +296,8 @@ def publish_to_gumroad(blueprint: dict, file_url: str, filename: str, cover_url:
         data=payload,
         timeout=30,
     )
-    check_response(create, "Gumroad create product")
-    pid = create.json()["product"]["id"]
+    created_product = check_response(create, "Gumroad create product")["product"]
+    pid = created_product["id"]
 
     attach = requests.put(
         f"https://api.gumroad.com/v2/products/{pid}",
@@ -321,8 +322,8 @@ def publish_to_gumroad(blueprint: dict, file_url: str, filename: str, cover_url:
         params={"access_token": GUMROAD_TOKEN},
         timeout=30,
     )
-    check_response(enable, "Gumroad enable")
-    return enable.json()["product"]
+    edata = check_response(enable, "Gumroad enable")
+    return edata.get("product") or created_product
 
 
 def main():
